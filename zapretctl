@@ -1,0 +1,957 @@
+#!/usr/bin/env python3
+"""zapretctl - привилегированный хелпер Zapret2 Control.
+
+Узкий API: только фиксированные подкоманды, вывод - одна JSON-строка.
+Никакого shell=True, никаких "выполнить произвольную команду".
+Устанавливается root-ом в /usr/local/libexec/zapret2-gui/zapretctl.
+"""
+import datetime
+import glob
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+BASE = os.environ.get("ZAPRET_GUI_BASE", "/opt/zapret2")
+CONFIG = os.path.join(BASE, "config")
+NFQWS2 = os.path.join(BASE, "nfq2", "nfqws2")
+APDIR = os.path.join(BASE, "autopilot")
+AUTOPILOT = os.path.join(APDIR, "autopilot.sh")
+TARGETS = os.path.join(APDIR, "targets.conf")
+LIBEXEC = "/usr/local/libexec/zapret2-gui"
+BAK_PREFIX = "config.bak-gui-"
+KEEP_BAK = 20
+UNIT = "zapret2"
+# растёт при появлении новых подкоманд: GUI сверяет версию установленного хелпера
+VERSION = 6
+
+# --- подбор обхода для сайта ---
+PINS_BEGIN = "# >>> zapret2-gui: подбор обхода (правится приложением, не руками)"
+PINS_END = "# <<< zapret2-gui: конец блока подбора"
+PINS_REF = "$PINS_OPT"
+PINS_FLAGS = "--filter-tcp=443 --filter-l7=tls"
+PINS_FLAGS_QUIC = "--filter-udp=443 --filter-l7=quic"
+PIN_PROGRESS = "/run/zapret2-gui-autotune.json"
+HOST_RE = re.compile(
+    r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$")
+
+
+def emit(obj):
+    sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\n")
+    sys.stdout.flush()
+    sys.exit(0 if obj.get("ok") else 1)
+
+
+def fail(msg, **kw):
+    kw["ok"] = False
+    kw["error"] = str(msg)
+    emit(kw)
+
+
+def need_root():
+    if os.geteuid() != 0:
+        fail("нужны права root: запусти через sudo/pkexec")
+
+
+def run(args, timeout=30, stdin_text=None):
+    try:
+        p = subprocess.run(args, capture_output=True, text=True,
+                           timeout=timeout, input=stdin_text)
+        return p.returncode, p.stdout, p.stderr
+    except FileNotFoundError:
+        return 127, "", "команда не найдена: %s" % args[0]
+    except subprocess.TimeoutExpired:
+        return 124, "", "таймаут %s" % args[0]
+
+
+def systemctl(*args, timeout=60):
+    return run(["systemctl"] + list(args), timeout=timeout)
+
+
+def read_config():
+    try:
+        with open(CONFIG, encoding="utf-8", errors="replace") as f:
+            return f.read()
+    except OSError as e:
+        fail("не читается config: %s" % e)
+
+
+def cfg_var(name, text=None):
+    text = read_config() if text is None else text
+    pat = re.compile(r"^\s*" + re.escape(name) + r"=(.*)$", re.M)
+    m = pat.findall(text)
+    if not m:
+        return ""
+    return m[-1].strip().strip('"').strip("'")
+
+
+def pins_value(text=None):
+    """Значение PINS_OPT: может быть многострочным (TLS + QUIC)."""
+    text = read_config() if text is None else text
+    m = re.search(r'^\s*PINS_OPT="(.*?)"\s*$', text, re.M | re.S)
+    return m.group(1) if m else ""
+
+
+def nfqws2_opt(text=None):
+    """Возвращает значение NFQWS2_OPT (оно многострочное, в кавычках)."""
+    text = read_config() if text is None else text
+    m = re.search(r'^\s*NFQWS2_OPT="(.*?)"\s*$', text, re.M | re.S)
+    if not m:
+        m = re.search(r"^\s*NFQWS2_OPT='(.*?)'\s*$", text, re.M | re.S)
+    return m.group(1) if m else ""
+
+
+def count_profiles(text=None):
+    value = nfqws2_opt(text)
+    if not value:
+        return 0
+    pins = pins_value(text)
+    if pins and PINS_REF in value:
+        value = value.replace(PINS_REF, pins)
+    return len(re.findall(r"--new(?:=\S+)?", value)) + 1
+
+
+def nft_ok():
+    rc, so, se = run(["nft", "list", "table", "inet", "zapret2"], timeout=20)
+    if rc != 0:
+        return None, (se or so).strip()
+    return ("chain postnat" in so), ""
+
+
+def dry_run_text(text):
+    """Возвращает (ok, подробности). Проверяет только аргументы nfqws2."""
+    fd, tmp = tempfile.mkstemp(prefix="zapret-cfgcheck-")
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(text)
+    try:
+        script = ('set -a; . "$1" >/dev/null 2>&1; set +a; exec "$2" --dry-run '
+                  '--qnum=300 --in-range=-s34228 $NFQWS2_OPT')
+        rc, so, se = run(["bash", "-c", script, "_", tmp, NFQWS2], timeout=60)
+        blob = (so or "") + (se or "")
+        verified = "command line parameters verified" in blob
+        bad = re.search(r"unknown|invalid|error in|not found", blob, re.I)
+        if verified and not bad:
+            return True, blob[-1500:]
+        return False, blob[-2500:]
+    finally:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+
+
+def http_code(url, timeout=12):
+    rc, so, se = run(["curl", "-4", "-sS", "-o", "/dev/null", "-w", "%{http_code}",
+                      "--max-time", str(timeout), url], timeout=timeout + 8)
+    if rc != 0:
+        return "000"
+    return (so or "000").strip() or "000"
+
+
+def health():
+    yt = http_code("https://www.youtube.com/")
+    dc = http_code("https://discord.com/")
+    rc, so, _ = systemctl("is-active", UNIT)
+    active = so.strip() == "active"
+    ok = active and yt == "200" and dc in ("200", "301", "302", "403")
+    return {"active": active, "youtube": yt, "discord": dc, "ok": ok}
+
+
+def backup(prefix=BAK_PREFIX):
+    ts = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+    dst = os.path.join(BASE, prefix + ts)
+    shutil.copy2(CONFIG, dst)
+    olds = sorted(glob.glob(os.path.join(BASE, prefix + "*")))
+    for old in olds[:-KEEP_BAK]:
+        try:
+            os.unlink(old)
+        except OSError:
+            pass
+    return dst
+
+
+def install_text(text):
+    """Атомарная запись конфига: temp в том же каталоге + os.replace."""
+    fd, tmp = tempfile.mkstemp(prefix=".config.new-", dir=BASE)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(text)
+    st = os.stat(CONFIG)
+    os.chmod(tmp, st.st_mode & 0o777)
+    os.chown(tmp, st.st_uid, st.st_gid)
+    os.replace(tmp, CONFIG)
+
+
+def wait_active(seconds=8):
+    deadline = time.time() + seconds
+    while time.time() < deadline:
+        rc, so, _ = systemctl("is-active", UNIT)
+        if so.strip() == "active":
+            return True
+        time.sleep(0.5)
+    return False
+
+
+def restart_and_check(gate):
+    systemctl("restart", UNIT, timeout=90)
+    time.sleep(6)
+    if not wait_active(8):
+        return {"ok": False, "reason": "сервис не поднялся"}
+    h = health()
+    if gate and not h["ok"]:
+        return {"ok": False, "reason": "проверка доступа не прошла", "health": h}
+    return {"ok": True, "health": h}
+
+
+# ---------- команды ----------
+
+def cmd_status():
+    rc_a, so_a, _ = systemctl("is-active", UNIT)
+    rc_e, so_e, _ = systemctl("is-enabled", UNIT)
+    rc_p, so_p, _ = systemctl("show", "-p", "MainPID", "-p", "ActiveEnterTimestamp", UNIT)
+    pid = ""
+    since = ""
+    for line in so_p.splitlines():
+        if line.startswith("MainPID="):
+            pid = line.split("=", 1)[1].strip()
+        if line.startswith("ActiveEnterTimestamp="):
+            since = line.split("=", 1)[1].strip()
+    text = read_config()
+    ok_nft, nft_err = nft_ok()
+    emit({"ok": True,
+          "active": so_a.strip(),
+          "enabled": so_e.strip(),
+          "pid": pid,
+          "since": since,
+          "active_since_ok": rc_a == 0,
+          "nft": ok_nft,
+          "nft_error": nft_err,
+          "profiles": count_profiles(text),
+          "ports_tcp": cfg_var("NFQWS2_PORTS_TCP", text),
+          "ports_udp": cfg_var("NFQWS2_PORTS_UDP", text),
+          "mode_filter": cfg_var("MODE_FILTER", text),
+          "fwtype": cfg_var("FWTYPE", text),
+          "qnum": cfg_var("QNUM", text),
+          "config_size": len(text)})
+
+
+def cmd_svc(action):
+    if action not in ("start", "stop", "restart", "enable", "disable"):
+        fail("недопустимое действие: %s" % action)
+    need_root()
+    if action in ("start", "stop", "restart"):
+        rc, so, se = systemctl(action, UNIT, timeout=90)
+    else:
+        rc, so, se = systemctl(action, UNIT, timeout=60)
+    time.sleep(1)
+    rc_a, so_a, _ = systemctl("is-active", UNIT)
+    emit({"ok": rc == 0, "action": action, "active": so_a.strip(),
+          "error": "" if rc == 0 else (se or so).strip()})
+
+
+def cmd_dryrun():
+    text = sys.stdin.read()
+    if "NFQWS2_OPT=" not in text:
+        fail("во входных данных нет NFQWS2_OPT - это не конфиг zapret2")
+    ok, detail = dry_run_text(text)
+    emit({"ok": ok, "detail": detail})
+
+
+def cmd_apply():
+    need_root()
+    text = sys.stdin.read()
+    if "NFQWS2_OPT=" not in text:
+        fail("во входных данных нет NFQWS2_OPT - отказ от применения")
+    rc, so, se = run(["bash", "-n", "-c", text], timeout=20)
+    if rc != 0:
+        fail("синтаксис shell неверен: %s" % (se or so).strip())
+    ok, detail = dry_run_text(text)
+    if not ok:
+        fail("nfqws2 не подтвердил параметры - конфиг не применён", detail=detail)
+    bak = backup()
+    install_text(text)
+    res = restart_and_check(gate=True)
+    if not res["ok"]:
+        shutil.copy2(bak, CONFIG)
+        health_after = restart_and_check(gate=False)
+        emit({"ok": False, "reverted": True, "backup": os.path.basename(bak),
+              "error": res.get("reason"), "health_before_revert": res.get("health"),
+              "health_after_revert": health_after.get("health")})
+    emit({"ok": True, "backup": os.path.basename(bak), "health": res.get("health")})
+
+
+def cmd_backup():
+    need_root()
+    emit({"ok": True, "backup": os.path.basename(backup())})
+
+
+def cmd_list_backups():
+    items = []
+    for path in sorted(glob.glob(os.path.join(BASE, "config.bak-*")), key=os.path.getmtime, reverse=True):
+        try:
+            st = os.stat(path)
+        except OSError:
+            continue
+        items.append({"name": os.path.basename(path), "size": st.st_size,
+                      "mtime": datetime.datetime.fromtimestamp(st.st_mtime).strftime("%Y-%m-%d %H:%M:%S")})
+    emit({"ok": True, "items": items[:40]})
+
+
+def cmd_rollback(name):
+    need_root()
+    if "/" in name or name.startswith("."):
+        fail("недопустимое имя бэкапа")
+    src = os.path.join(BASE, name)
+    if not os.path.isfile(src) or not name.startswith("config."):
+        fail("бэкап не найден: %s" % name)
+    cur = backup(prefix="config.bak-gui-before-rollback-")
+    install_text(open(src, encoding="utf-8", errors="replace").read())
+    res = restart_and_check(gate=False)
+    emit({"ok": res["ok"], "restored": name, "saved_current": os.path.basename(cur),
+          "health": res.get("health"), "error": res.get("reason")})
+
+
+def hostlist_path(fname):
+    safe = os.path.basename(fname)
+    if not safe.endswith(".txt") or "/" in fname:
+        fail("недопустимое имя списка: %s" % fname)
+    return os.path.join(BASE, "hostlists", safe)
+
+
+def cmd_hostlists():
+    items = []
+    for path in sorted(glob.glob(os.path.join(BASE, "hostlists", "*.txt"))):
+        try:
+            with open(path, encoding="utf-8", errors="replace") as f:
+                lines = [x.strip() for x in f if x.strip() and not x.strip().startswith("#")]
+        except OSError:
+            lines = []
+        items.append({"name": os.path.basename(path), "count": len(lines), "domains": lines})
+    auto = os.path.join(BASE, "ipset", "zapret-hosts-auto.txt")
+    auto_count = 0
+    auto_items = []
+    try:
+        with open(auto, encoding="utf-8", errors="replace") as f:
+            auto_items = [x.strip() for x in f if x.strip() and not x.strip().startswith("#")]
+        auto_count = len(auto_items)
+    except OSError:
+        pass
+    emit({"ok": True, "items": items, "auto_count": auto_count, "auto": auto_items[:400]})
+
+
+def cmd_hostlist_add(fname, domain):
+    need_root()
+    domain = domain.strip().lower()
+    if not re.match(r"^[a-z0-9][a-z0-9.*_-]*\.[a-z0-9._-]+$", domain):
+        fail("похоже, это не домен: %s" % domain)
+    path = hostlist_path(fname)
+    cur = []
+    if os.path.isfile(path):
+        with open(path, encoding="utf-8", errors="replace") as f:
+            cur = [x.strip() for x in f]
+    if domain in [x.lower() for x in cur]:
+        emit({"ok": True, "already": True, "count": len([x for x in cur if x])})
+    if not cur or cur[-1] != "":
+        cur.append("")
+    cur.insert(len(cur) - 1, domain)
+    backup_hostlist(path)
+    with open(path, "w", encoding="utf-8") as f:
+        f.write("\n".join(x for x in cur if x != "" ) + "\n")
+    emit({"ok": True, "added": domain, "count": len([x for x in cur if x])})
+
+
+def cmd_hostlist_set(fname):
+    """Целиком заменить список доменов: одна команда, один бэкап, без десятка sudo."""
+    need_root()
+    path = hostlist_path(fname)
+    domains = []
+    seen = set()
+    for line in sys.stdin.read().splitlines():
+        s = line.strip().lower()
+        if not s or s.startswith("#"):
+            continue
+        if not re.match(r"^[a-z0-9][a-z0-9.*_-]*\.[a-z0-9._-]+$", s):
+            fail("похоже, это не домен: %s" % s)
+        if s in seen:
+            continue
+        seen.add(s)
+        domains.append(s)
+    if not domains:
+        fail("в новом списке нет ни одного домена")
+    before = 0
+    if os.path.isfile(path):
+        with open(path, encoding="utf-8", errors="replace") as f:
+            before = len([x for x in f if x.strip() and not x.strip().startswith("#")])
+        backup_hostlist(path)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        f.write("\n".join(domains) + "\n")
+    emit({"ok": True, "name": os.path.basename(path), "count": len(domains), "before": before})
+
+
+def backup_hostlist(path):
+    ts = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+    try:
+        shutil.copy2(path, path + ".gui-" + ts)
+    except OSError:
+        pass
+
+
+def cmd_hostlist_del(fname, domain):
+    need_root()
+    path = hostlist_path(fname)
+    if not os.path.isfile(path):
+        fail("список не найден: %s" % fname)
+    with open(path, encoding="utf-8", errors="replace") as f:
+        lines = f.read().splitlines()
+    keep = [x for x in lines if x.strip().lower() != domain.strip().lower()]
+    if len(keep) == len(lines):
+        emit({"ok": True, "removed": False})
+    backup_hostlist(path)
+    with open(path, "w", encoding="utf-8") as f:
+        f.write("\n".join(keep).rstrip("\n") + "\n")
+    emit({"ok": True, "removed": True, "count": len([x for x in keep if x.strip()])})
+
+
+def cmd_targets_get():
+    try:
+        with open(TARGETS, encoding="utf-8", errors="replace") as f:
+            emit({"ok": True, "text": f.read()})
+    except OSError as e:
+        emit({"ok": False, "error": "targets.conf не читается: %s" % e, "text": ""})
+
+
+def cmd_targets_set():
+    need_root()
+    text = sys.stdin.read()
+    if not text.strip():
+        fail("пустой файл целей")
+    for line in text.splitlines():
+        s = line.strip()
+        if not s or s.startswith("#"):
+            continue
+        parts = s.split("|")
+        if len(parts) != 4:
+            fail("неверный формат строки: %s (нужно имя|хост|порт|класс)" % s)
+    ts = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+    shutil.copy2(TARGETS, TARGETS + ".gui-" + ts)
+    tmp = TARGETS + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(text)
+    os.replace(tmp, TARGETS)
+    emit({"ok": True, "backup": os.path.basename(TARGETS) + ".gui-" + ts})
+
+
+def cmd_autopilot_check():
+    need_root()
+    if not os.path.isfile(AUTOPILOT):
+        fail("не найден %s" % AUTOPILOT)
+    rc, so, se = run(["bash", AUTOPILOT, "check"], timeout=180)
+    emit({"ok": rc == 0, "rc": rc, "output": (so or "") + (se or "")})
+
+
+def cmd_autotune(action):
+    need_root()
+    if action not in ("on", "off"):
+        fail("autotune принимает on|off")
+    script = os.path.join(LIBEXEC, "enable-autotune.sh" if action == "on" else "disable-autotune.sh")
+    if not os.path.isfile(script):
+        fail("скрипт не установлен: %s (запусти sudo ./install-root.sh)" % script)
+    rc, so, se = run(["bash", script], timeout=240)
+    emit({"ok": rc == 0, "rc": rc, "output": (so or "") + (se or "")[-3000:]})
+
+
+def cmd_autotune_state():
+    snap = os.path.join(BASE, "config.noautotune")
+    text = read_config()
+    ladder = [{"n": c["n"], "fn": c["fn"], "raw": c["raw"][:200]} for c in ladder_candidates(text)]
+    emit({"ok": True, "enabled": os.path.isfile(snap),
+          "snapshot": os.path.basename(snap) if os.path.isfile(snap) else "",
+          "circular_in_config": "--lua-desync=circular" in text,
+          "ladder": ladder})
+
+
+# ------------------------------------------- подбор обхода для конкретного сайта
+
+def read_config_strict():
+    """То же, что read_config, но без errors="replace": config не портим."""
+    try:
+        with open(CONFIG, encoding="utf-8") as f:
+            return f.read()
+    except OSError as e:
+        fail("не читается config: %s" % e)
+    except UnicodeDecodeError as e:
+        fail("config не в UTF-8: %s" % e)
+
+
+def host_from(spec):
+    """'https://Example.COM/x?y' -> 'example.com'."""
+    s = (spec or "").strip()
+    if not s:
+        fail("пустой адрес сайта")
+    s = re.sub(r"^[A-Za-z][A-Za-z0-9+.-]*://", "", s)
+    s = re.split(r"[/?#]", s, maxsplit=1)[0]
+    if "@" in s:
+        s = s.rsplit("@", 1)[1]
+    s = s.split(":", 1)[0].strip().lower().strip(".")
+    if not HOST_RE.match(s):
+        fail("не похоже на домен: %r" % spec)
+    if not re.search(r"[a-z]", s):
+        fail("нужен домен, а не IP-адрес: %r" % spec)
+    return s
+
+
+def url_from(spec):
+    s = (spec or "").strip()
+    if re.match(r"^https?://", s, re.I):
+        return s
+    return "https://" + host_from(s) + "/"
+
+
+def ladder_candidates(text=None):
+    """Стратегии из LADDER_AUTO ровно так, как их исполняет circular.
+
+    circular исполняет только инстансы с аргументом strategy=N, остальные
+    пропускает. Поэтому куски без тега отбрасываются (в текущем конфиге это
+    "мёртвые" fake перед strategy=4 и strategy=5), а куски с одинаковым N
+    склеиваются в одну составную стратегию.
+    """
+    text = read_config() if text is None else text
+    m = re.search(r'^[ \t]*LADDER_AUTO="(.*?)"[ \t]*$', text, re.M | re.S)
+    if not m:
+        return []
+    groups = []
+    for chunk in m.group(1).split("--lua-desync="):
+        chunk = re.sub(r"[\s\\]+", " ", chunk).strip()
+        if not chunk:
+            continue
+        num = re.search(r"(?:^|:)strategy=(\d+)", chunk)
+        if not num:
+            continue
+        n = int(num.group(1))
+        if groups and groups[-1]["n"] == n:
+            groups[-1]["parts"].append(chunk)
+        else:
+            groups.append({"n": n, "parts": [chunk]})
+    groups.sort(key=lambda g: g["n"])
+    return [{"n": g["n"], "fn": g["parts"][0].split(":", 1)[0],
+             "raw": " --lua-desync=".join(g["parts"])} for g in groups]
+
+
+def _pin_line(host, raw, quic=False):
+    """Один профиль nfqws2 для закреплённого сайта: TLS или QUIC."""
+    if quic:
+        head, payload = PINS_FLAGS_QUIC, "quic_initial"
+    else:
+        head, payload = PINS_FLAGS, "tls_client_hello"
+    return "%s --hostlist-domains=%s --payload=%s --lua-desync=%s --new" % (
+        head, host, payload, raw)
+
+
+def strip_pins(text):
+    """Убрать свой блок подбора: маркеры, PINS_OPT и ссылку на него."""
+    out, inside = [], False
+    for ln in text.splitlines(True):
+        head = ln.strip()
+        if head.startswith(PINS_BEGIN):
+            if inside:
+                fail("в config два начала блока подбора - правлю только свой блок")
+            inside = True
+            continue
+        if head.startswith(PINS_END):
+            if not inside:
+                fail("в config конец блока подбора без начала - правлю только свой блок")
+            inside = False
+            continue
+        if inside:
+            continue
+        if head == PINS_REF:
+            continue
+        out.append(ln)
+    if inside:
+        fail("в config блок подбора не закрыт - отказываюсь править")
+    return "".join(out)
+
+
+def parse_pins(text):
+    """Прочитать блок подбора.
+
+    Один сайт - одна запись: строки TLS и QUIC склеиваются, у записи
+    появляется quic=True. Старые конфиги (только TLS) читаются как раньше.
+    """
+    pins, inside = [], False
+    for ln in text.splitlines():
+        head = ln.strip()
+        if head.startswith(PINS_BEGIN):
+            inside = True
+            continue
+        if head.startswith(PINS_END):
+            inside = False
+            continue
+        if not inside:
+            continue
+        hm = re.search(r"--hostlist-domains=([A-Za-z0-9.-]+)", ln)
+        dm = re.search(r"--lua-desync=(.*?)(?:\s+--new\b)", ln)
+        if not hm or not dm:
+            continue
+        raw = dm.group(1).strip()
+        quic = "--filter-udp" in ln
+        num = re.search(r"(?:^|:)strategy=(\d+)", raw)
+        host = hm.group(1)
+        if pins and pins[-1]["host"] == host and pins[-1]["raw"] == raw:
+            if quic:
+                pins[-1]["quic"] = True
+            continue
+        pins.append({"host": host, "raw": raw,
+                     "n": int(num.group(1)) if num else 0,
+                     "fn": raw.split(":", 1)[0], "quic": quic})
+    return pins
+
+
+def insert_pins(text, pins):
+    """Переписать блок подбора. Пустой список - просто убрать блок."""
+    base = strip_pins(text)
+    if not pins:
+        return base
+    lines = base.splitlines(True)
+    pos = None
+    for i, ln in enumerate(lines):
+        if re.match(r"^\s*NFQWS2_OPT=", ln):
+            pos = i
+            break
+    if pos is None:
+        fail("в config нет NFQWS2_OPT - некуда вставлять блок")
+    lines_out = []
+    for p in pins:
+        lines_out.append(_pin_line(p["host"], p["raw"]))
+        if p.get("quic"):
+            lines_out.append(_pin_line(p["host"], p["raw"], quic=True))
+    body = (" \\\n").join(lines_out)
+    block = [PINS_BEGIN + "\n", 'PINS_OPT="' + body + '"\n', PINS_END + "\n"]
+    return "".join(lines[:pos] + block + [lines[pos], PINS_REF + "\n"] + lines[pos + 1:])
+
+
+def write_progress(obj):
+    """Прогресс для GUI: файл на tmpfs, права 0644 (читает обычный юзер)."""
+    try:
+        tmp = PIN_PROGRESS + ".new"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(obj, f, ensure_ascii=False)
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, PIN_PROGRESS)
+    except OSError:
+        pass
+
+
+def restart_quick(seconds=20):
+    rc, so, se = systemctl("restart", UNIT, timeout=120)
+    if rc != 0:
+        return {"ok": False, "reason": "systemctl restart вернул код %d" % rc,
+                "detail": ((so or "") + (se or ""))[-800:]}
+    if not wait_active(seconds):
+        rc, so, se = systemctl("status", UNIT, timeout=30)
+        return {"ok": False, "reason": "сервис не поднялся за %d с" % seconds,
+                "detail": ((so or "") + (se or ""))[-800:]}
+    time.sleep(1.5)
+    return {"ok": True}
+
+
+def ok_code(code):
+    return bool(code) and code[0] in "23"
+
+
+def _find_report(host, url, results, winner, elapsed):
+    lines = ["Сайт: %s (%s)" % (host, url),
+             "Проверено стратегий: %d, время: %d с" % (len(results), elapsed), ""]
+    for r in results:
+        codes = " ".join(r.get("codes") or []) or "-"
+        lines.append("%2s. %-14s %-10s %s" % (r.get("n"), r.get("fn"), codes, r.get("verdict")))
+    if winner:
+        lines += ["", "Подошла стратегия %s (%s)%s:" % (
+            winner["n"], winner["fn"],
+            " + QUIC" if winner.get("quic") else ""),
+                  "  " + winner["raw"]]
+    return "\n".join(lines)
+
+
+def cmd_pins():
+    text = read_config()
+    pins = parse_pins(text)
+    emit({"ok": True, "pins": pins, "count": len(pins),
+          "quic": sum(1 for p in pins if p.get("quic")),
+          "has_block": PINS_BEGIN in text, "profiles": count_profiles(text)})
+
+
+def cmd_probe(spec):
+    url = url_from(spec)
+    t0 = time.time()
+    code = http_code(url, timeout=12)
+    emit({"ok": True, "url": url, "host": host_from(url), "code": code,
+          "ms": int((time.time() - t0) * 1000), "works": ok_code(code)})
+
+
+STOP_FILE = "/tmp/zapret2-gui-stop"
+
+
+def stop_requested():
+    """Панель просит остановить подбор: файл-просьба существует.
+
+    Файл сразу удаляется, чтобы просьба не сработала повторно.
+    """
+    try:
+        os.unlink(STOP_FILE)
+        return True
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return False
+
+
+def cmd_find(spec):
+    """Перебрать стратегии LADDER_AUTO для одного сайта и закрепить победителя.
+
+    Каждая стратегия ставится отдельным профилем для --hostlist-domains=<сайт>,
+    проверяется через nfqws2 --dry-run, затем перезапуск сервиса и два запроса.
+    Любая ошибка - конфиг возвращается байт в байт.
+    """
+    need_root()
+    host = host_from(spec)
+    url = url_from(spec)
+    text0 = read_config_strict()
+    pins0 = parse_pins(text0)
+    keep = [p for p in pins0 if p["host"] != host]
+    old = [p for p in pins0 if p["host"] == host]
+    cands = ladder_candidates(text0)
+    if not cands:
+        fail("в config нет LADDER_AUTO - перебирать нечего")
+    if old:
+        cands = [{"n": old[0]["n"], "fn": "как сейчас", "raw": old[0]["raw"],
+                  "quic": bool(old[0].get("quic"))}] + cands
+    rc, so, _ = systemctl("is-active", UNIT)
+    if so.strip() != "active":
+        fail("сервис zapret2 не запущен - подбор невозможен",
+             health={"active": False, "youtube": "?", "discord": "?"})
+    rc, so, _ = run(["getent", "hosts", host], timeout=15)
+    if rc != 0 or not so.strip():
+        fail("имя %s не разрешается в IP - проверь написание сайта" % host)
+    try:
+        os.unlink(STOP_FILE)  # старая просьба об остановке не должна мешать
+    except OSError:
+        pass
+    base = strip_pins(text0)
+    bak = backup("config.bak-find-")
+    results, winner, abort = [], None, ""
+    t_start = time.time()
+    for i, c in enumerate(cands, 1):
+        if stop_requested():
+            install_text(text0)
+            restart_quick()
+            write_progress({"active": False, "error": "остановлено пользователем"})
+            fail("подбор остановлен пользователем. Конфиг возвращён как был.",
+                 results=results, stopped=True, backup=os.path.basename(bak))
+        write_progress({"active": True, "host": host, "url": url, "i": i,
+                        "total": len(cands), "strategy": c["n"],
+                        "stage": "проверяю стратегию %s из %s" % (i, len(cands))})
+        # TLS-профиль ставим всегда, QUIC - добавкой. TLS-имитацию
+        # (--lua-desync=fake:blob=...) в QUIC не переносим: там другой протокол.
+        trial = insert_pins(base, keep + [{"host": host, "raw": c["raw"]}])
+        ok, detail = dry_run_text(trial)
+        quic_used = bool(c.get("quic"))
+        if ok and quic_used:
+            q = insert_pins(base, keep + [{"host": host, "raw": c["raw"], "quic": True}])
+            ok_q, _dq = dry_run_text(q)
+            if ok_q:
+                trial = q
+            else:
+                quic_used = False
+        elif ok and "blob=" not in c["raw"]:
+            q = insert_pins(base, keep + [{"host": host, "raw": c["raw"], "quic": True}])
+            ok_q, _dq = dry_run_text(q)
+            if ok_q:
+                trial, quic_used = q, True
+        if not ok:
+            results.append({"n": c["n"], "fn": c["fn"], "raw": c["raw"], "codes": [],
+                            "ms": 0, "verdict": "nfqws2 не принял аргументы",
+                            "detail": detail[-400:]})
+            continue
+        install_text(trial)
+        started = restart_quick()
+        if not started["ok"]:
+            abort = started.get("reason") or "сервис не поднялся"
+            results.append({"n": c["n"], "fn": c["fn"], "raw": c["raw"], "codes": [],
+                            "ms": 0, "verdict": abort,
+                            "detail": started.get("detail", "")})
+            break
+        t0 = time.time()
+        codes = [http_code(url, timeout=8) for _ in range(2)]
+        ms = int((time.time() - t0) * 1000)
+        good = all(ok_code(x) for x in codes)
+        results.append({"n": c["n"], "fn": c["fn"], "raw": c["raw"], "codes": codes,
+                        "ms": ms, "quic": quic_used,
+                        "verdict": "подошло" if good else "не подошло"})
+        if good:
+            winner = dict(c)
+            winner["quic"] = quic_used
+            break
+    elapsed = int(time.time() - t_start)
+    if abort:
+        install_text(text0)
+        restart_quick()
+        write_progress({"active": False, "error": abort})
+        fail("подбор прерван (%s). Конфиг возвращён как был." % abort,
+             results=results, backup=os.path.basename(bak))
+    if winner is None:
+        install_text(text0)
+        restart_quick()
+        write_progress({"active": False, "error": "нет подходящей стратегии"})
+        fail("ни одна из %d стратегий не подошла к %s. Конфиг возвращён как был."
+             % (len(results), host), results=results, health=health(),
+             backup=os.path.basename(bak))
+    final = insert_pins(text0, keep + [{"host": host, "raw": winner["raw"],
+                                        "quic": bool(winner.get("quic"))}])
+    ok, detail = dry_run_text(final)
+    if not ok:
+        install_text(text0)
+        restart_quick()
+        write_progress({"active": False, "error": "итоговый конфиг не принят"})
+        fail("итоговый конфиг не принят nfqws2: %s. Конфиг возвращён." % detail[-600:])
+    install_text(final)
+    started = restart_quick()
+    check = http_code(url, timeout=10) if started["ok"] else ""
+    if not started["ok"] or not ok_code(check):
+        install_text(text0)
+        restart_quick()
+        write_progress({"active": False, "error": "проверка после закрепления не прошла"})
+        fail("после закрепления %s ответил %s - конфиг возвращён."
+             % (host, check or "никак"), results=results, health=health(),
+             backup=os.path.basename(bak))
+    write_progress({"active": False, "host": host, "strategy": winner["n"], "ok": True})
+    emit({"ok": True, "host": host, "url": url, "winner": winner, "results": results,
+          "tested": len(results), "elapsed": elapsed, "check": check,
+          "backup": os.path.basename(bak), "health": health(),
+          "report": _find_report(host, url, results, winner, elapsed)})
+
+
+def cmd_unpin(spec):
+    need_root()
+    host = host_from(spec)
+    text0 = read_config_strict()
+    pins = parse_pins(text0)
+    rest = [p for p in pins if p["host"] != host]
+    if len(rest) == len(pins):
+        fail("сайт %s не закреплён" % host)
+    final = insert_pins(text0, rest)
+    ok, detail = dry_run_text(final)
+    if not ok:
+        fail("nfqws2 не принял конфиг без закрепления: %s" % detail[-600:])
+    bak = backup("config.bak-unpin-")
+    install_text(final)
+    started = restart_quick()
+    if not started["ok"]:
+        install_text(text0)
+        restart_quick()
+        fail("не удалось применить: %s. Конфиг возвращён." % started.get("reason"))
+    emit({"ok": True, "host": host, "profiles": count_profiles(final),
+          "backup": os.path.basename(bak), "health": health()})
+
+
+def cmd_env():
+    user = os.environ.get("SUDO_USER") or os.environ.get("USER") or ""
+    fails = None
+    if os.geteuid() == 0 and user and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.-]{0,31}", user):
+        try:
+            fails = _fail_count(user)
+        except Exception:  # noqa: BLE001
+            fails = None
+    emit({"ok": True, "base": BASE, "config": CONFIG, "nfqws2": NFQWS2,
+          "autopilot": AUTOPILOT, "libexec": LIBEXEC, "euid": os.geteuid(),
+          "nfqws2_exists": os.path.isfile(NFQWS2),
+          "faillock": shutil.which("faillock") is not None,
+          "faillock_fails": fails,
+          "unlock_supported": True})
+
+
+def _fail_count(user):
+    faillock = shutil.which("faillock") or "/usr/bin/faillock"
+    rc, out, err = run([faillock, "--user", user], timeout=30)
+    m = re.search(r":\s*(\d+)\s+failures?", (out or "") + (err or ""))
+    return int(m.group(1)) if m else 0
+
+
+def cmd_unlock(user):
+    """Снять блокировку входа (pam_faillock) для своего пользователя."""
+    need_root()
+    if not user:
+        fail("не указан пользователь")
+    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.-]{0,31}", user):
+        fail("недопустимое имя пользователя")
+    if user == "root":
+        fail("для root блокировку не снимаю")
+    try:
+        import pwd
+        pwd.getpwnam(user)
+    except KeyError:
+        fail("нет такого пользователя: %s" % user)
+    su = os.environ.get("SUDO_USER", "")
+    if su and su != user:
+        fail("можно снимать блокировку только своему пользователю (%s)" % su)
+    faillock = shutil.which("faillock") or "/usr/bin/faillock"
+    if not os.path.isfile(faillock):
+        fail("не найден faillock - блокировка входа не используется")
+    before = _fail_count(user)
+    rc, out, err = run([faillock, "--user", user, "--reset"], timeout=30)
+    if rc != 0:
+        fail("faillock не смог сбросить: %s" % (err or out).strip()[:400])
+    emit({"ok": True, "user": user, "before": before, "after": _fail_count(user),
+          "out": (out or "").strip()[:600]})
+
+
+def cmd_version():
+    emit({"ok": True, "version": VERSION, "path": os.path.abspath(__file__)})
+
+
+def main(argv):
+    if len(argv) < 2:
+        fail("нет подкоманды")
+    cmd = argv[1]
+    a = argv[2:]
+    table = {
+        "status": lambda: cmd_status(),
+        "version": lambda: cmd_version(),
+        "env": lambda: cmd_env(),
+        "svc": lambda: cmd_svc(a[0] if a else ""),
+        "dryrun": lambda: cmd_dryrun(),
+        "apply": lambda: cmd_apply(),
+        "backup": lambda: cmd_backup(),
+        "list-backups": lambda: cmd_list_backups(),
+        "rollback": lambda: cmd_rollback(a[0] if a else ""),
+        "hostlists": lambda: cmd_hostlists(),
+        "hostlist-add": lambda: cmd_hostlist_add(a[0], a[1]),
+        "hostlist-set": lambda: cmd_hostlist_set(a[0] if a else ""),
+        "hostlist-del": lambda: cmd_hostlist_del(a[0], a[1]),
+        "targets-get": lambda: cmd_targets_get(),
+        "targets-set": lambda: cmd_targets_set(),
+        "autopilot-check": lambda: cmd_autopilot_check(),
+        "autotune": lambda: cmd_autotune(a[0] if a else ""),
+        "autotune-state": lambda: cmd_autotune_state(),
+        "pins": lambda: cmd_pins(),
+        "probe": lambda: cmd_probe(a[0] if a else ""),
+        "find": lambda: cmd_find(a[0] if a else ""),
+        "unpin": lambda: cmd_unpin(a[0] if a else ""),
+        "unlock": lambda: cmd_unlock(a[0] if a else ""),
+    }
+    if cmd not in table:
+        fail("неизвестная подкоманда: %s" % cmd)
+    try:
+        table[cmd]()
+    except IndexError:
+        fail("недостаточно аргументов для %s" % cmd)
+    except Exception as e:  # noqa
+        fail("внутренняя ошибка: %s" % e)
+
+
+if __name__ == "__main__":
+    main(sys.argv)
